@@ -1,0 +1,15 @@
+telegram_bot:
+  token: "123456789:REPLACE_WITH_TELEGRAM_BOT_TOKEN"
+  admin_chat_id: 249792088
+
+# Опционально: если поля ниже не заданы, бот подхватит api_base, api_token,
+# database_url и write_sql из соседнего ../chgk_results/config.json и secrets.yaml.
+chgk:
+  api_base: "https://api.rating.chgk.info"
+  api_token: "rt_REPLACE_WITH_RATING_TOKEN"
+  database_url: "postgresql://chgk_owner:REPLACE_PASSWORD@127.0.0.1:5434/chgk"
+  write_sql: true
+  request_delay_seconds: 0.12
+  items_per_page: 500
+  epics_threshold: 0.3
+  history_games_limit: 30

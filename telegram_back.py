@@ -1,231 +1,375 @@
-# coding: utf-8
-from aiogram import Bot, Dispatcher, types
-from aiogram.contrib.fsm_storage.memory import MemoryStorage
-from aiogram.utils import executor
-from aiogram.dispatcher.filters.state import State, StatesGroup
-from aiogram.dispatcher import FSMContext
+"""Telegram bot entrypoint and aiogram handlers for ChGK analytics."""
 
-import numpy as np
-import pandas as pd
+from __future__ import annotations
 
-import os
-current_dir = os.path.abspath(os.getcwd())
-parent_dir = os.path.dirname(current_dir)
+import asyncio
+import html
+import logging
+from pathlib import Path
 
-import data_load as dl
-import epics as chst
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import KeyboardButton, Message, ReplyKeyboardMarkup
 
-import sys
-sys.path.append(current_dir)
+from analytics import parse_entity_id
+from bot_config import load_bot_settings
+from bot_store import SavedUserTeam
+from formatting import (
+    format_help_message,
+    format_history_report,
+    format_saved_team_badge,
+    format_tournament_analysis,
+)
+from service import ChgkBotService, ServiceDataError, UserInputError
 
-telegram_settings = dl.read_yaml_config('config.yaml', section='telgram_test_bot')
-telegram_api_token = telegram_settings['token']
-admin_chat_id = 249792088
+log = logging.getLogger(__name__)
 
-postres_settings = dl.read_yaml_config('config.yaml', section='logging')
+BTN_ANALYZE_TOURNAMENT = "Разобрать турнир"
+BTN_STYLE_HISTORY = "Стиль за 30 игр"
+BTN_CHANGE_TEAM = "Сменить команду"
+BTN_SET_TEAM = "Указать команду"
+MENU_BUTTONS = {BTN_ANALYZE_TOURNAMENT, BTN_STYLE_HISTORY, BTN_CHANGE_TEAM, BTN_SET_TEAM}
 
 
-hello_message = """Привет! Этот бот поможет тебе узнать детали того, как ты играешь турниры! 
-"""
-choice_message = """Выберете вариант из предложенных: 
-"""
-option1_message = """Посмотреть вероятности взятий конкретного турнира"""
-option2_message = """Посмотреть таблицу"""
-option3_message = """Запланировать календарь"""
+class BotStates(StatesGroup):
+    waiting_for_team = State()
+    waiting_for_tournament = State()
 
-team_request_message = """
-Для начала, пожалуйста, введи ID своей команды. 
-Его можно узнать тут: https://rating.chgk.info/teams
-"""
-team_request_sucsess_message = """
-Команда {team_name} успешно найдена!
-"""
-tournament_request_message = """Отлично! 
-Теперь введи ID турнира. 
-Его можно узнать тут: https://rating.chgk.info/tournaments
-"""
-tournament_request_sucsess_message = """
-Турнир {tourn_name} в базе существует!
-"""
-before_proc_message = """Отлично! 
-Теперь мы попробуем забрать данные с турнирного сайта и всё посчитать.
-Это занимает какое-то время, обычно 5-10 секунд
-"""
-finish_message = """'ОК' возвращает вас в главное меню
-"""
-error_message = """Что-то пошло не так. Возможно, ошибка на нашей стороне. А возможно, вы ввели что-то неожиданное
-Попробуйте начать сначала, выбрав команду /start
-"""
-# about buttons
-def make_answer_buttons(buttons_lst):
-    markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    for button in buttons_lst:
-        item = types.KeyboardButton(button)
-        markup.add(item)
-    
-    return markup 
 
-# Определяем состояния
-class Form(StatesGroup):
-    # ожидание ввода команды
-    waiting_for_team = State()  
-    # ожидание ввода турнира
-    waiting_for_tourn = State()
-    # ожидание выбора опции в главном меню
-    waiting_for_option = State()  
+def build_main_keyboard(*, has_team: bool) -> ReplyKeyboardMarkup:
+    team_btn = BTN_CHANGE_TEAM if has_team else BTN_SET_TEAM
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text=BTN_ANALYZE_TOURNAMENT), KeyboardButton(text=BTN_STYLE_HISTORY)],
+            [KeyboardButton(text=team_btn)],
+        ],
+        resize_keyboard=True,
+    )
 
-# Инициализация бота и диспетчера
-bot = Bot(token=telegram_api_token)
-storage = MemoryStorage()
-dp = Dispatcher(bot, storage=storage)
 
-@dp.message_handler(commands='start', state='*')
-async def show_main_menu(message: types.Message, state: FSMContext):
-    await Form.waiting_for_option.set()
+def create_router(service: ChgkBotService) -> Router:
+    router = Router()
 
-    markup = make_answer_buttons([
-                                    option1_message, 
-                                    option2_message, 
-                                    option3_message,
-                                ])
-    await message.answer(hello_message)
-    await message.answer(choice_message, reply_markup=markup)
+    async def _fetch_saved_team(message: Message) -> SavedUserTeam | None:
+        if message.from_user is None:
+            return None
+        return await asyncio.to_thread(service.get_saved_team, message.from_user.id)
 
-    await Form.waiting_for_option.set()  # Устанавливаем состояние ожидания опции
+    async def _run_and_reply_history(message: Message, saved: SavedUserTeam) -> None:
+        kb = build_main_keyboard(has_team=True)
+        try:
+            history = await asyncio.to_thread(
+                service.get_team_history_report,
+                saved.team_id,
+                fallback_team_name=saved.team_name,
+            )
+        except ServiceDataError as exc:
+            await message.answer(html.escape(str(exc)), reply_markup=kb)
+            return
+        await message.answer(format_history_report(history), reply_markup=kb)
 
-@dp.message_handler(state=Form.waiting_for_option)
-async def process_option(message: types.Message, state: FSMContext):
-    markup = make_answer_buttons([
-    'Ok',
-                        ])
-    if message.text.lower() == option1_message.lower():
-        result = await current_tourn_stat(state, message)
-    elif message.text.lower() == option2_message.lower():
-        result = await option2_proc(message)
-    elif message.text.lower() == option3_message.lower():
-        result = await option3_proc(message)
-    elif message.text.lower() == "Ok".lower():
-        result = await show_main_menu(message, state)
-    else:
-        await message.answer(error_message, reply_markup=markup)
+    async def _safe_delete(msg: Message) -> None:
+        try:
+            await msg.delete()
+        except Exception:
+            pass
 
-@dp.message_handler(lambda message: message.text.lower() == "Ok", state=Form.waiting_for_option)
-async def back_to_main_menu(message: types.Message, state: FSMContext):
-    await show_main_menu(message)
+    async def _run_and_reply_tournament(
+        message: Message,
+        raw_tournament: str,
+        saved: SavedUserTeam,
+        state: FSMContext,
+    ) -> None:
+        kb = build_main_keyboard(has_team=True)
+        status_msg = await message.answer("Загружаю результаты турнира и считаю метрики…")
+        try:
+            result = await asyncio.to_thread(
+                service.analyze_tournament,
+                raw_tournament,
+                saved.team_id,
+                fallback_team_name=saved.team_name,
+            )
+        except UserInputError as exc:
+            await _safe_delete(status_msg)
+            await message.answer(str(exc), reply_markup=kb)
+            return
+        except ServiceDataError as exc:
+            await _safe_delete(status_msg)
+            await message.answer(html.escape(str(exc)), reply_markup=kb)
+            return
 
-async def current_tourn_stat(state, message):
-     await Form.waiting_for_team.set()
-     await message.answer(team_request_message, reply_markup=types.ReplyKeyboardRemove())
+        await _safe_delete(status_msg)
+        await state.clear()
 
-@dp.message_handler(state=Form.waiting_for_team)
-async def get_team(message, state): 
-    team_id = message.text  
-    await state.update_data(team_id=team_id)
+        if not result.team_participated or result.report is None:
+            badge = format_saved_team_badge(saved.team_id, saved.team_name)
+            await message.answer(
+                f"Команда {badge} не принимала участия в турнире "
+                f"«{html.escape(result.tournament_name)}» (ID {result.tournament_id}).\n\n"
+                "Проверьте ID турнира или смените команду кнопкой «Сменить команду».",
+                reply_markup=kb,
+            )
+            return
 
-    try:
-        team_name = chst.get_team_name(team_id)
+        text = format_tournament_analysis(
+            result.report,
+            result.history,
+            used_cached_sql_masks=result.used_cached_sql_masks,
+        )
+        await message.answer(text, reply_markup=kb)
+
+    @router.message(CommandStart())
+    async def cmd_start(message: Message, state: FSMContext) -> None:
+        await state.clear()
+        saved = await _fetch_saved_team(message)
+        kb = build_main_keyboard(has_team=saved is not None)
+        if saved is not None:
+            badge = format_saved_team_badge(saved.team_id, saved.team_name)
+            await message.answer(
+                f"Привет! Ваша сохранённая команда: <b>{badge}</b>.\n\n"
+                "Выберите действие в меню или сразу пришлите ID / ссылку на турнир.",
+                reply_markup=kb,
+            )
+        else:
+            await state.set_state(BotStates.waiting_for_team)
+            await message.answer(
+                "Привет! Я анализирую результаты и игровой стиль команд ЧГК.\n\n"
+                "Отправьте ID вашей команды или ссылку на неё на сайте рейтинга "
+                "(например, <code>78030</code> или <code>https://rating.chgk.info/teams/78030</code>) — "
+                "я запомню её, чтобы не спрашивать каждый раз.",
+                reply_markup=kb,
+            )
+
+    @router.message(Command("help"))
+    async def cmd_help(message: Message) -> None:
+        saved = await _fetch_saved_team(message)
         await message.answer(
-                                team_request_sucsess_message.format(team_name=team_name), 
-                                reply_markup=types.ReplyKeyboardRemove()
-                            )
-        
-        await Form.waiting_for_tourn.set()
-        await message.answer(tournament_request_message)
-    except Exception as e:
-        print(str(e))
-        await message.answer(error_message)
+            format_help_message(),
+            reply_markup=build_main_keyboard(has_team=saved is not None),
+        )
 
-@dp.message_handler(state=Form.waiting_for_tourn)
-async def get_tourn(message, state): 
-    tourn_id = message.text  
-    await state.update_data(tourn_id=tourn_id)
+    @router.message(Command("team"))
+    async def cmd_team(message: Message, command: CommandObject, state: FSMContext) -> None:
+        if command.args and message.from_user is not None:
+            try:
+                saved = await asyncio.to_thread(
+                    service.resolve_and_save_team,
+                    message.from_user.id,
+                    command.args,
+                    chat_id=message.chat.id,
+                    username=message.from_user.username,
+                )
+            except (UserInputError, ServiceDataError) as exc:
+                existing = await _fetch_saved_team(message)
+                await message.answer(
+                    str(exc),
+                    reply_markup=build_main_keyboard(has_team=existing is not None),
+                )
+                return
 
-    try:
-        tourn_name = chst.get_tournament_name(tourn_id)
+            await state.clear()
+            badge = format_saved_team_badge(saved.team_id, saved.team_name)
+            await message.answer(
+                f"Команда сохранена: <b>{badge}</b>.",
+                reply_markup=build_main_keyboard(has_team=True),
+            )
+            return
+
+        saved = await _fetch_saved_team(message)
+        current_note = ""
+        if saved is not None:
+            badge = format_saved_team_badge(saved.team_id, saved.team_name)
+            current_note = f"Сейчас выбрана команда: <b>{badge}</b>.\n"
+        await state.set_state(BotStates.waiting_for_team)
+        await state.update_data(pending_action=None)
         await message.answer(
-                                tournament_request_sucsess_message.format(tourn_name=tourn_name), 
-                                reply_markup=types.ReplyKeyboardRemove()
-                            )
-        await message.answer(before_proc_message)
-        await Form.waiting_for_option.set()
-        await make_concl(message, state)
+            f"{current_note}Отправьте ID команды или ссылку с rating.chgk.info:",
+            reply_markup=build_main_keyboard(has_team=saved is not None),
+        )
 
-    except Exception as e:
-        print(str(e))
-        await message.answer(error_message)
+    @router.message(F.text.in_({BTN_CHANGE_TEAM, BTN_SET_TEAM}))
+    async def btn_change_team(message: Message, state: FSMContext) -> None:
+        saved = await _fetch_saved_team(message)
+        current_note = ""
+        if saved is not None:
+            badge = format_saved_team_badge(saved.team_id, saved.team_name)
+            current_note = f"Текущая команда: <b>{badge}</b>.\n"
+        await state.set_state(BotStates.waiting_for_team)
+        await state.update_data(pending_action=None)
+        await message.answer(
+            f"{current_note}Введите новый ID команды или ссылку вида "
+            "<code>https://rating.chgk.info/teams/78030</code>:",
+            reply_markup=build_main_keyboard(has_team=saved is not None),
+        )
 
-async def option2_proc(message):
-    markup = make_answer_buttons([
-    'Ok',
-                        ])
-    await message.answer("Эта функция появится позже", reply_markup=markup)
+    @router.message(F.text == BTN_ANALYZE_TOURNAMENT)
+    async def btn_analyze_tournament(message: Message, state: FSMContext) -> None:
+        saved = await _fetch_saved_team(message)
+        if saved is None:
+            await state.set_state(BotStates.waiting_for_team)
+            await state.update_data(pending_action="tournament")
+            await message.answer(
+                "Сначала укажите вашу команду — я запомню её. "
+                "Отправьте ID команды или ссылку с rating.chgk.info:",
+                reply_markup=build_main_keyboard(has_team=False),
+            )
+            return
 
-async def option3_proc(message):
-    markup = make_answer_buttons([
-    'Ok',
-                        ])
-    await message.answer("Эта функция появится позже", reply_markup=markup)
+        badge = format_saved_team_badge(saved.team_id, saved.team_name)
+        await state.set_state(BotStates.waiting_for_tournament)
+        await message.answer(
+            f"Команда: <b>{badge}</b>.\n"
+            "Отправьте ID турнира или ссылку (например, <code>12770</code> или "
+            "<code>https://rating.chgk.info/tournament/12770</code>):",
+            reply_markup=build_main_keyboard(has_team=True),
+        )
 
-async def make_concl(message, state):
-    markup = make_answer_buttons([
-        'Ok',
-                            ])
+    @router.message(F.text == BTN_STYLE_HISTORY)
+    async def btn_style_history(message: Message, state: FSMContext) -> None:
+        await state.clear()
+        saved = await _fetch_saved_team(message)
+        if saved is None:
+            await state.set_state(BotStates.waiting_for_team)
+            await state.update_data(pending_action="history")
+            await message.answer(
+                "Сначала укажите вашу команду — я запомню её. "
+                "Отправьте ID команды или ссылку с rating.chgk.info:",
+                reply_markup=build_main_keyboard(has_team=False),
+            )
+            return
+        await _run_and_reply_history(message, saved)
 
-    threshold = 0.3
-    user_data = await state.get_data() 
-    tourn_id = int(user_data.get("tourn_id")) 
-    team_id = int(user_data.get("team_id"))
-
-    try:
-        tourn_df, question_df, players_df = chst.get_tourn_result(tourn_id)
-        await message.answer("Результаты турнира в базе найдены")
+    @router.message(BotStates.waiting_for_team, F.text)
+    async def process_team_input(message: Message, state: FSMContext) -> None:
+        if message.from_user is None or message.text is None:
+            return
+        data = await state.get_data()
+        pending_action = data.get("pending_action")
 
         try:
-            question_df = question_df.merge(tourn_df, 'left', on=['tourn_id', 'team_id'])
-            qv_df = chst.tourn_stat(question_df)
-            qv_stat = chst.diff_stat(qv_df)
-            await message.answer("Расплюсовка турнира загружена", reply_markup=markup)
+            saved = await asyncio.to_thread(
+                service.resolve_and_save_team,
+                message.from_user.id,
+                message.text,
+                chat_id=message.chat.id,
+                username=message.from_user.username,
+            )
+        except (UserInputError, ServiceDataError) as exc:
+            existing = await _fetch_saved_team(message)
+            await message.answer(
+                str(exc),
+                reply_markup=build_main_keyboard(has_team=existing is not None),
+            )
+            return
 
-            try:
-                res_df = qv_stat[
-                                (qv_stat['team_id'] == team_id) &
-                                (qv_stat['from_expected'] > threshold)
-                                ].sort_values(by='from_expected', ascending=False)
-            except Exception as e:
-                print(str(e))
-                await message.answer("Кажется, команда не играла выбранный вами турнир", reply_markup=markup)
+        badge = format_saved_team_badge(saved.team_id, saved.team_name)
+        kb = build_main_keyboard(has_team=True)
 
-            if len(res_df) == 0:
-                await message.answer("Кажется, команда не играла выбранный вами турнир", reply_markup=markup)
-            else:
-                res_df['difficulty'] = np.round(res_df['difficulty'], 2)
-                res_df['from_expected'] = np.round(res_df['from_expected'], 2)
-                epics_df = res_df[
-                                    res_df['qv_result'] == 1
-                                ][[
-                                    'team_name', 
-                                    'question_num', 'difficulty', 'from_expected'
-                                ]].set_index('team_name')
-                
-                prod_df = res_df[
-                                    res_df['qv_result'] == 0
-                                ][[
-                                    'team_name', 
-                                    'question_num', 'difficulty', 'from_expected'
-                                ]].set_index('team_name')
+        if pending_action == "tournament":
+            await state.set_state(BotStates.waiting_for_tournament)
+            await state.update_data(pending_action=None)
+            await message.answer(
+                f"Команда сохранена: <b>{badge}</b>.\n"
+                "Теперь отправьте ID турнира или ссылку на него:",
+                reply_markup=kb,
+            )
+            return
 
-                res_str, pdod_str, epic_str = chst.make_strs(res_df, epics_df, prod_df)
-                await message.answer(res_str)
-                await message.answer(pdod_str)
-                await message.answer(epic_str, reply_markup=markup)
+        if pending_action == "history":
+            await state.clear()
+            await message.answer(f"Команда сохранена: <b>{badge}</b>.", reply_markup=kb)
+            await _run_and_reply_history(message, saved)
+            return
 
-        except Exception as e:
-            print(str(e))
-            await message.answer("Кажется, расплюсовки у турнира ещё нет", reply_markup=markup)
-    except Exception as e:
-        print(str(e))
-        await message.answer("Кажется, с турниром есть какая-то ошибка", reply_markup=markup)
+        await state.clear()
+        await message.answer(
+            f"Команда сохранена: <b>{badge}</b>.\n"
+            "Теперь можно разобрать турнир (пришлите ID турнира или нажмите кнопку) "
+            "или посмотреть стиль за 30 игр.",
+            reply_markup=kb,
+        )
+
+    @router.message(BotStates.waiting_for_tournament, F.text)
+    async def process_tournament_input(message: Message, state: FSMContext) -> None:
+        if message.text is None:
+            return
+        saved = await _fetch_saved_team(message)
+        if saved is None:
+            await state.set_state(BotStates.waiting_for_team)
+            await state.update_data(pending_action="tournament")
+            await message.answer(
+                "Сначала укажите ID вашей команды:",
+                reply_markup=build_main_keyboard(has_team=False),
+            )
+            return
+        await _run_and_reply_tournament(message, message.text, saved, state)
+
+    @router.message(F.text)
+    async def fallback_text_handler(message: Message, state: FSMContext) -> None:
+        if message.text is None or message.from_user is None:
+            return
+        text = message.text.strip()
+
+        # If user explicitly pasted a team URL outside state, update their saved team.
+        if "rating.chgk." in text.lower() and "/team" in text.lower():
+            if parse_entity_id(text, "team") is not None:
+                await state.set_state(BotStates.waiting_for_team)
+                await state.update_data(pending_action=None)
+                await process_team_input(message, state)
+                return
+
+        saved = await _fetch_saved_team(message)
+        # If user has a saved team and sent a tournament ID or URL directly, analyze it right away!
+        if saved is not None and parse_entity_id(text, "tournament") is not None:
+            await _run_and_reply_tournament(message, text, saved, state)
+            return
+
+        if saved is None and parse_entity_id(text, "team") is not None:
+            await state.set_state(BotStates.waiting_for_team)
+            await state.update_data(pending_action=None)
+            await process_team_input(message, state)
+            return
+
+        await message.answer(
+            "Выберите действие на клавиатуре ниже или используйте /help.",
+            reply_markup=build_main_keyboard(has_team=saved is not None),
+        )
+
+    return router
 
 
-if __name__ == '__main__':
-    executor.start_polling(dp, skip_updates=True)
+async def run_bot(config_path: str | Path | None = None) -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    settings = load_bot_settings(config_path)
+    service = ChgkBotService(settings)
+    await asyncio.to_thread(service.init_storage)
+
+    bot = Bot(
+        token=settings.telegram_token,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+    dp = Dispatcher(storage=MemoryStorage())
+    dp.include_router(create_router(service))
+
+    if settings.admin_chat_id is not None:
+        try:
+            await bot.send_message(settings.admin_chat_id, "Бот запущен.")
+        except Exception as exc:
+            log.warning("Не удалось отправить стартовое сообщение админу: %s", exc)
+
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await bot.session.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(run_bot())

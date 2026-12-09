@@ -1,0 +1,24 @@
+# Secrets. Keep a local copy and copy it to the VM by hand.
+*.yaml
+*.yml
+!config.example.yaml
+.env
+.env.*
+
+# Virtualenvs & bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Datasets
+*.csv
+*.tsv
+*.xlsx
+*.xls
+*.parquet
+*.feather
+*.pickle
+*.pkl
+*.sqlite
+*.db
